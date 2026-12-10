@@ -1,8 +1,10 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+<link rel="preconnect" href="https://script.google.com">
+<link rel="preconnect" href="https://challenges.cloudflare.com" crossorigin>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 
   <!-- PWA install metadata -->
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -179,6 +181,18 @@
     #install-btn:hover { background-color: var(--primary-dark); }
     #install-btn:active { transform: scale(0.96); }
 
+
+    /* A quiet, readable security gate with no decorative loading animations. */
+    #splash-screen { background:#f2f5f1; isolation:isolate; z-index:30; padding:24px; box-sizing:border-box; }
+    .splash-ring { animation:none; border:1px solid #d7e4d9; }
+    .splash-ring.r2,.splash-ring.r3 { display:none; }
+    .splash-logo { animation:none; filter:none; }
+    .splash-title { font-size:24px; font-weight:700; }
+    .splash-status { max-width:340px; text-align:center; justify-content:center; font-size:14px; line-height:1.5; letter-spacing:0; }
+    .splash-spinner { flex:0 0 14px; }
+    #captcha-widget { max-width:100%; }
+    button:focus-visible { outline:3px solid #a57924; outline-offset:3px; }
+    @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
@@ -198,21 +212,21 @@
       <span id="splash-status-text" role="status" aria-live="polite">Complete the security check to continue.</span>
     </div>
     <div id="captcha-widget" style="margin-top:24px;min-height:65px"></div>
-    <small style="margin-top:12px;color:#47554e">V16.0</small>
+    <small style="margin-top:12px;color:#47554e">V16.1</small>
   </div>
 
   <div id="offline-fallback">
     <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="var(--danger)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom: 16px;"><path d="m2 2 20 20"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M2 8.82a15 15 0 0 1 4.17-2.65"/><path d="M10.66 5c4.01-.36 8.14.9 11.34 3.82"/></svg>
     <h2>No Connection</h2>
     <p>You must be connected to the internet to launch the attendance portal.</p>
-    <button onclick="window.location.reload()">Try Again</button>
+    <p>Attendance will reconnect when your connection returns.</p>
   </div>
 
   <button id="install-btn">⬇ Install App</button>
 
   <div class="wrapper" id="app-wrapper">
     <!-- Isolate the public Apps Script app from existing Google account cookies. -->
-    <iframe id="attendance-frame" credentialless loading="eager" inert aria-hidden="true" allow="geolocation; camera; microphone" allowfullscreen title="GDL Attendance"></iframe>
+    <iframe id="attendance-frame" credentialless loading="eager" inert aria-hidden="true" allow="geolocation" allowfullscreen title="GDL Attendance"></iframe>
   </div>
 
 
@@ -221,28 +235,162 @@
 const TURNSTILE_SITE_KEY = '0x4AAAAAAF_GPBg4z9QM1oCW';
 // Keep this deployment ID when updating the existing Apps Script deployment.
 const ATTENDANCE_APP_URL = 'https://script.google.com/macros/s/AKfycbxuqmvzNQMfinIyuNQqDUz1VfCBdxw0acde1gRd-IAmw5J3uTUpXXPpCFn_sP3J-U_Z/exec';
-const bridgeToken = Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
+let bridgeToken = makeBridgeToken();
 const frame=document.getElementById('attendance-frame');
 const gate=document.getElementById('splash-screen');
 const statusText=document.getElementById('splash-status-text');
-let child=null, childOrigin='', requestId='', proof='', widgetId=null, gateVerified=false, appReady=false, started=false;
-function showGate(message) {
-  // Keep the frame rendered behind the opaque gate so mobile browsers can start it.
-  gate.style.display='flex';frame.setAttribute('inert','');frame.setAttribute('aria-hidden','true');statusText.textContent=message;
+let child=null,childOrigin='',requestId='',proof='',proofAt=0,proofAcknowledged=false;
+let widgetId=null,gateVerified=false,appReady=false,started=false;
+let frameAttempts=0,frameTimer=null,recoveryTimer=null,proofTimer=null,widgetTimer=null,readyTimer=null;
+let widgetFailures=0,terminal=false,frameStartedAt=0;
+function makeBridgeToken(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');}
+function showGate(message){
+  gate.style.display='flex';frame.setAttribute('inert','');frame.setAttribute('aria-hidden','true');
+  statusText.textContent=message;
 }
-function showApplication() {
+function showApplication(){
   if(!gateVerified || !appReady)return;
+  terminal=false;clearTimeout(readyTimer);clearTimeout(recoveryTimer);recoveryTimer=null;
   gate.style.display='none';frame.removeAttribute('inert');frame.removeAttribute('aria-hidden');
 }
-function sendChild(payload) {
-  if(child)child.postMessage(Object.assign({},payload,{bridgeToken}),childOrigin);
-}
-function deliverProof() {
-  if(!child || !requestId || !proof)return;
-  const token=proof;proof='';
+function sendChild(payload){if(child)child.postMessage(Object.assign({},payload,{bridgeToken}),childOrigin);}
+function deliverProof(){
+  if(!child || !requestId || !proof || proofAcknowledged || gateVerified)return;
+  if(Date.now()-proofAt>240000){proof='';resetWidget();return;}
   statusText.textContent='Verifying security check…';
-  sendChild({type:'GDL_CAPTCHA_TOKEN',requestId,token});
+  sendChild({type:'GDL_CAPTCHA_TOKEN',requestId,token:proof});
+  clearTimeout(proofTimer);
+  proofTimer=setTimeout(deliverProof,1500);
 }
+function stopWithCode(code){
+  terminal=true;clearTimeout(frameTimer);clearTimeout(proofTimer);clearTimeout(readyTimer);
+  clearTimeout(recoveryTimer);recoveryTimer=null;
+  showGate(code==='CAPTCHA_CONFIG'?'Security check needs administrator attention. Reference: CAPTCHA_CONFIG.':
+    'Unable to connect after automatic recovery. Check your connection or contact HR. Reference: '+code+'.');
+}
+function recoverFrame(code){
+  // Do not reload a signed-in app or replay any clock/Resolve submission.
+  if(appReady || terminal || recoveryTimer!==null)return;
+  if(navigator.onLine===false || document.hidden){
+    showGate(navigator.onLine===false?'You are offline. We’ll reconnect when you’re online.':'Waiting to resume attendance…');return;
+  }
+  if(frameAttempts>=2){stopWithCode(code);return;}
+  frameAttempts++;
+  showGate('Reconnecting automatically… '+frameAttempts+' of 2');
+  recoveryTimer=setTimeout(()=>{
+    recoveryTimer=null;
+    if(navigator.onLine===false || document.hidden){frameAttempts--;return;}
+    clearTimeout(frameTimer);clearTimeout(proofTimer);clearTimeout(readyTimer);clearTimeout(widgetTimer);
+    child=null;childOrigin='';requestId='';proof='';proofAcknowledged=false;gateVerified=false;started=false;
+    bridgeToken=makeBridgeToken();
+    if(widgetId!==null && typeof turnstile!=='undefined'){turnstile.remove(widgetId);widgetId=null;}
+    widgetFailures=0;startFrame();
+    if(typeof turnstile!=='undefined')turnstileReady();
+  },frameAttempts*1200);
+}
+function watchFrame(){
+  clearTimeout(frameTimer);
+  frameTimer=setTimeout(()=>{
+    if(child || appReady || terminal)return;
+    if(navigator.onLine===false || document.hidden){watchFrame();return;}
+    recoverFrame('APP_CONNECTION');
+  },60000);
+}
+function startFrame(){
+  if(started)return;started=true;frameStartedAt=Date.now();
+  const url=new URL(ATTENDANCE_APP_URL);
+  url.searchParams.set('parentOrigin','https://attendance.gdl.bt');
+  url.searchParams.set('bridgeToken',bridgeToken);
+  url.searchParams.set('build','16.1');
+  frame.src=url.href;watchFrame();
+}
+function resetWidget(){
+  proof='';proofAcknowledged=false;clearTimeout(proofTimer);
+  if(widgetId!==null && typeof turnstile!=='undefined')turnstile.reset(widgetId);
+}
+function retryWidget(code){
+  if(gateVerified || terminal)return;
+  proof='';clearTimeout(proofTimer);clearTimeout(widgetTimer);
+  if(navigator.onLine===false){showGate('You are offline. We’ll reconnect when you’re online.');return;}
+  if(widgetFailures>=2){stopWithCode('CHALLENGE_'+String(code||'FAILED').replace(/[^A-Z0-9_]/gi,'').slice(0,20));return;}
+  widgetFailures++;
+  showGate('Reconnecting the security check…');
+  widgetTimer=setTimeout(resetWidget,widgetFailures*1500);
+}
+function turnstileReady(){
+  if(window.location.origin!=='https://attendance.gdl.bt'){showGate('Open attendance.gdl.bt to use this attendance portal.');return;}
+  if(widgetId!==null)return;
+  const generation=bridgeToken;
+  widgetId=turnstile.render('#captcha-widget',{
+    sitekey:TURNSTILE_SITE_KEY,action:'attendance_entry',cData:bridgeToken,theme:'light',
+    retry:'never','refresh-expired':'manual','refresh-timeout':'manual',
+    callback:token=>{
+      if(generation!==bridgeToken || gateVerified || terminal)return;
+      proof=token;proofAt=Date.now();proofAcknowledged=false;widgetFailures=0;
+      statusText.textContent='Connecting to attendance…';startFrame();deliverProof();
+    },
+    'expired-callback':()=>{if(generation!==bridgeToken)return;proof='';if(!gateVerified&&!terminal)resetWidget();},
+    'error-callback':code=>{if(generation===bridgeToken)retryWidget(code);return true;},
+    'timeout-callback':()=>{if(generation===bridgeToken)retryWidget('TIMEOUT');}
+  });
+}
+window.addEventListener('message',event=>{
+  const data=event.data;
+  if(!data || typeof data!=='object' || data.bridgeToken!==bridgeToken || terminal)return;
+  if(!child){
+    if(!['GDL_CAPTCHA_READY','GDL_CHILD_ERROR'].includes(data.type) || !/^https:\/\/[a-z0-9-]+-script\.googleusercontent\.com$/.test(event.origin) || !event.source)return;
+    child=event.source;childOrigin=event.origin;clearTimeout(frameTimer);
+  }
+  if(event.source!==child || event.origin!==childOrigin)return;
+  if(data.type==='GDL_CAPTCHA_READY'){
+    if(typeof data.requestId!=='string' || !/^[a-f0-9-]{36}$/.test(data.requestId))return;
+    if(requestId===data.requestId){deliverProof();return;}
+    const firstHandshake=!requestId;
+    requestId=data.requestId;gateVerified=false;proofAcknowledged=false;clearTimeout(readyTimer);
+    showGate('Complete the security check to continue.');
+    if(proof)deliverProof();else if(widgetId!==null&&!firstHandshake)resetWidget();
+  }else if(data.type==='GDL_CAPTCHA_RECEIVED' && data.requestId===requestId){
+    proofAcknowledged=true;proof='';clearTimeout(proofTimer);
+  }else if(data.type==='GDL_CAPTCHA_PROGRESS' && data.requestId===requestId){
+    statusText.textContent='Security check is taking a moment. Reconnecting automatically…';
+  }else if(data.type==='GDL_CAPTCHA_VERIFIED' && data.requestId===requestId){
+    proof='';proofAcknowledged=true;clearTimeout(proofTimer);gateVerified=true;
+    statusText.textContent='Opening attendance…';showApplication();
+    readyTimer=setTimeout(()=>{if(gateVerified&&!appReady)recoverFrame('APP_STARTUP');},20000);
+  }else if(data.type==='GDL_CAPTCHA_ERROR' && data.requestId===requestId){
+    proof='';clearTimeout(proofTimer);gateVerified=false;
+    if(data.code==='CAPTCHA_CONFIG')stopWithCode('CAPTCHA_CONFIG');
+    else showGate('Reconnecting the security check…');
+  }else if(data.type==='GDL_CAPTCHA_STOP'){
+    stopWithCode(data.code==='CAPTCHA_CONFIG'?'CAPTCHA_CONFIG':'VERIFICATION');
+  }else if(data.type==='GDL_APP_READY'){
+    appReady=true;showApplication();
+  }else if(data.type==='GDL_CHILD_ERROR'){
+    if(data.code==='CAPTCHA_CONFIG')stopWithCode('CAPTCHA_CONFIG');
+    else recoverFrame('APP_STARTUP');
+  }else if(gateVerified && ['GDL_LOGIN_GET','GDL_LOGIN_SAVE','GDL_LOGIN_CLEAR'].includes(data.type)){
+    if(typeof data.requestId!=='string'||data.requestId.length>100)return;
+    sendChild({type:'GDL_LOGIN_RESULT',requestId:data.requestId,ok:true,session:null});
+  }
+});
+window.addEventListener('offline',()=>{
+  // Keep the running application's own offline/readiness handling in charge.
+  if(!appReady)showGate('You are offline. We’ll reconnect when you’re online.');
+});
+window.addEventListener('online',()=>{
+  if(appReady || terminal)return;
+  if(!child)recoverFrame('APP_CONNECTION');else if(!gateVerified)resetWidget();
+});
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden || appReady || terminal || navigator.onLine===false)return;
+  if(!child && Date.now()-frameStartedAt>60000)recoverFrame('APP_CONNECTION');
+  else if(proof)deliverProof();
+});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js?v=16.1',{updateViaCache:'none'}).catch(()=>{});
+setTimeout(()=>{if(widgetId===null&&!terminal)stopWithCode('CHALLENGE_SCRIPT');},60000);
+// Load only the public shell concurrently with Turnstile. All data/RPC gates remain.
+if(window.location.origin==='https://attendance.gdl.bt')startFrame();
+
 async function clearLegacyAppData() {
   const exact=['gdlEmployeeLoginV156','cachedSites','savedEmpId','savedEmpName','savedEmpLocation','savedEmpType','deviceToken'];
   for(const name of ['localStorage','sessionStorage']) {
@@ -268,65 +416,6 @@ window.addEventListener('pageshow',event=>{
     window.location.replace(fresh.href);
   }
 });
-function startFrame() {
-  if(started)return;started=true;
-  const url=new URL(ATTENDANCE_APP_URL);
-  url.searchParams.set('parentOrigin','https://attendance.gdl.bt');
-  url.searchParams.set('bridgeToken',bridgeToken);
-  frame.src=url.href;
-  setTimeout(()=>{
-    if(!child)showGate('The attendance app did not connect. Close this app and reopen attendance.gdl.bt in Chrome or Safari.');
-  },60000);
-}
-function turnstileReady() {
-  if(window.location.origin!=='https://attendance.gdl.bt'){
-    showGate('Open attendance.gdl.bt to use this attendance portal.');return;
-  }
-  widgetId=turnstile.render('#captcha-widget',{
-    sitekey:TURNSTILE_SITE_KEY,action:'attendance_entry',cData:bridgeToken,
-    theme:'light',
-    callback:token=>{proof=token;statusText.textContent='Connecting to attendance…';startFrame();deliverProof();},
-    'expired-callback':()=>{proof='';if(!gateVerified)showGate('Security check expired. Please complete it again.');},
-    'error-callback':()=>{proof='';showGate('Security check unavailable. Check your connection and reopen the app.');},
-    'timeout-callback':()=>{proof='';showGate('Security check timed out. Close and reopen the app to try again.');}
-  });
-}
-window.addEventListener('message',event=>{
-  const data=event.data;
-  if(!data || typeof data!=='object' || data.bridgeToken!==bridgeToken)return;
-  if(!child){
-    if(!['GDL_CAPTCHA_READY','GDL_CHILD_ERROR'].includes(data.type) || !/^https:\/\/[a-z0-9-]+-script\.googleusercontent\.com$/.test(event.origin) || !event.source)return;
-    child=event.source;childOrigin=event.origin;
-  }
-  if(event.source!==child || event.origin!==childOrigin)return;
-  if(data.type==='GDL_CAPTCHA_READY'){
-    if(typeof data.requestId!=='string' || !/^[a-f0-9-]{36}$/.test(data.requestId))return;
-    if(requestId===data.requestId)return;
-    const firstHandshake=!requestId;
-    requestId=data.requestId;gateVerified=false;
-    showGate('Complete the security check to continue.');
-    if(proof)deliverProof();else if(widgetId!==null && !firstHandshake)turnstile.reset(widgetId);
-  }else if(data.type==='GDL_CAPTCHA_VERIFIED' && data.requestId===requestId){
-    gateVerified=true;statusText.textContent='Loading attendance…';showApplication();
-    setTimeout(()=>{if(gateVerified && !appReady)showGate('The app could not finish loading. Close and reopen the app.');},30000);
-  }else if(data.type==='GDL_CAPTCHA_ERROR' && data.requestId===requestId){
-    gateVerified=false;showGate('Verification failed. Close and reopen the app to try again.');
-  }else if(data.type==='GDL_APP_READY'){
-    appReady=true;showApplication();
-  }else if(data.type==='GDL_CHILD_ERROR'){
-    if(!appReady)showGate('The app could not start. Close and reopen the app to reconnect.');
-  }else if(gateVerified && ['GDL_LOGIN_GET','GDL_LOGIN_SAVE','GDL_LOGIN_CLEAR'].includes(data.type)){
-    if(typeof data.requestId!=='string' || data.requestId.length>100)return;
-    // Older child builds receive no saved login; the wrapper never persists it.
-    sendChild({type:'GDL_LOGIN_RESULT',requestId:data.requestId,ok:true,session:null});
-  }
-});
-window.addEventListener('offline',()=>showGate('You are offline. Reconnect and reopen the app.'));
-if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js?v=16.0',{updateViaCache:'none'}).catch(()=>{});
-setTimeout(()=>{if(widgetId===null)showGate('Security check did not load. Check your connection and reopen the app.');},20000);
-
-    // Preload only the public shell. Its boot path waits for server CAPTCHA validation.
-    if(window.location.origin==='https://attendance.gdl.bt')startFrame();
 
     let deferredPrompt = null;
     const installBtn = document.getElementById('install-btn');
