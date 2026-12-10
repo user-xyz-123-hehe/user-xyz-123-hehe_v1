@@ -36,11 +36,11 @@
     }
     body, html { margin: 0; padding: 0; height: 100%; width: 100%; overflow: hidden; background-color: var(--bg); font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif; }
 
-    .wrapper { position: absolute; left: 0; width: 100vw; top: -55px; height: calc(100vh + 55px); background-color: var(--bg); }
-    @media (min-width: 600px) { .wrapper { top: -45px; height: calc(100vh + 45px); } }
-    @media (min-width: 1024px) { .wrapper { top: -36px; height: calc(100vh + 36px); } }
-
-    iframe { width: 100%; height: 100%; border: none; background-color: transparent; }
+    /* Size the whole iframe to the visible screen; never crop Google's host frame. */
+    :root { --app-viewport-height:100vh; --app-viewport-top:0px; }
+    @supports(height:100dvh) { :root { --app-viewport-height:100dvh; } }
+    .wrapper { position:fixed; left:0; top:var(--app-viewport-top); width:100%; height:var(--app-viewport-height); background-color:var(--bg); }
+    iframe { display:block; width:100%; height:100%; border:none; background-color:transparent; }
 
     /* ───── Offline fallback ───── */
     #offline-fallback {
@@ -191,6 +191,7 @@
     .splash-status { max-width:340px; text-align:center; justify-content:center; font-size:14px; line-height:1.5; letter-spacing:0; }
     .splash-spinner { flex:0 0 14px; }
     #captcha-widget { max-width:100%; }
+    #splash-screen,#offline-fallback { top:var(--app-viewport-top); height:var(--app-viewport-height); width:100%; }
     button:focus-visible { outline:3px solid #a57924; outline-offset:3px; }
     @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
@@ -212,7 +213,7 @@
       <span id="splash-status-text" role="status" aria-live="polite">Complete the security check to continue.</span>
     </div>
     <div id="captcha-widget" style="margin-top:24px;min-height:65px"></div>
-    <small style="margin-top:12px;color:#47554e">V16.1</small>
+    <small style="margin-top:12px;color:#47554e">V16.1.1</small>
   </div>
 
   <div id="offline-fallback">
@@ -232,6 +233,24 @@
 
 <script>
 'use strict';
+// Mobile browser chrome/keyboards can make 100vh taller than the visible area.
+// This only resizes the wrapper; it never reloads an iframe or submits a request.
+function syncAppViewport(){
+  const viewport=window.visualViewport;
+  if(viewport && Number.isFinite(viewport.scale) && Math.abs(viewport.scale-1)>0.01)return;
+  const height=viewport && viewport.height || window.innerHeight;
+  if(!Number.isFinite(height) || height<=0)return;
+  const top=viewport && Number.isFinite(viewport.offsetTop)?Math.max(0,viewport.offsetTop):0;
+  document.documentElement.style.setProperty('--app-viewport-height',Math.round(height)+'px');
+  document.documentElement.style.setProperty('--app-viewport-top',Math.round(top)+'px');
+}
+syncAppViewport();
+window.addEventListener('resize',syncAppViewport);
+if(window.visualViewport){
+  window.visualViewport.addEventListener('resize',syncAppViewport);
+  window.visualViewport.addEventListener('scroll',syncAppViewport);
+}
+
 const TURNSTILE_SITE_KEY = '0x4AAAAAAF_GPBg4z9QM1oCW';
 // Keep this deployment ID when updating the existing Apps Script deployment.
 const ATTENDANCE_APP_URL = 'https://script.google.com/macros/s/AKfycbxuqmvzNQMfinIyuNQqDUz1VfCBdxw0acde1gRd-IAmw5J3uTUpXXPpCFn_sP3J-U_Z/exec';
@@ -301,7 +320,7 @@ function startFrame(){
   const url=new URL(ATTENDANCE_APP_URL);
   url.searchParams.set('parentOrigin','https://attendance.gdl.bt');
   url.searchParams.set('bridgeToken',bridgeToken);
-  url.searchParams.set('build','16.1');
+  url.searchParams.set('build','16.1.1');
   frame.src=url.href;watchFrame();
 }
 function resetWidget(){
@@ -386,7 +405,7 @@ document.addEventListener('visibilitychange',()=>{
   if(!child && Date.now()-frameStartedAt>60000)recoverFrame('APP_CONNECTION');
   else if(proof)deliverProof();
 });
-if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js?v=16.1',{updateViaCache:'none'}).catch(()=>{});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js?v=16.1.1',{updateViaCache:'none'}).catch(()=>{});
 setTimeout(()=>{if(widgetId===null&&!terminal)stopWithCode('CHALLENGE_SCRIPT');},60000);
 // Load only the public shell concurrently with Turnstile. All data/RPC gates remain.
 if(window.location.origin==='https://attendance.gdl.bt')startFrame();
